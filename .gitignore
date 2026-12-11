@@ -1,1 +1,6 @@
 data/
+.snakemake/
+.Rhistory
+.RData
+__pycache__/
+*.pyc
