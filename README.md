@@ -1,6 +1,44 @@
 # WYtigger
 Identifying autosomal and sex-linked contigs using a machine learning-based classifier
 
+## Repository structure
+
+```
+Snakefile                 # full pipeline: reads -> features -> dataset -> models
+config.yaml               # paths and parameters (edit or copy per dataset)
+samples.tsv               # sample sheet: sample, sex (F/M), r1, r2
+envs/                     # conda environments used by each rule
+src/
+  calculate_heterozygosity.py   # observed heterozygosity per contig and sample
+  gc_content.py                 # GC per contig (assembly FASTA) or per sample (BAM reads)
+  clean_classification.R        # contig -> chromosome assignment (human / chicken)
+  data_preprocessing.py         # merge features, female - male differences, class labels
+  graphs.py                     # per-chromosome plots of the features
+  machine_learning_approach.py  # model tuning and evaluation
+```
+
+## Usage
+
+1. Install [Snakemake](https://snakemake.readthedocs.io) and conda/mamba.
+2. Edit `config.yaml` (assembly, `system: XY|ZW`, classification files, RepeatMasker
+   species, adapters) and `samples.tsv` (one row per sample with its sex and FASTQ files).
+   The contig-to-chromosome assignment (`classification`) is the MUMmer output of the
+   assembly against the reference genome and is not produced by the pipeline.
+3. Run:
+
+```bash
+snakemake --use-conda --cores 20                         # whole pipeline
+snakemake --use-conda --cores 20 --configfile my.yaml    # another dataset
+snakemake -n                                              # dry run
+```
+
+Outputs are written to `results/` (`results_dir` in the config):
+`dataset/features.csv`, `plots/`, `ml/model_metrics.csv`, `ml/roc_comparison.pdf`.
+
+The scripts in `src/` can also be run on their own; see `--help` or the header of each file.
+Python dependencies for running them outside Snakemake are in `requirements.txt`.
+
+# Materials & Methods
 
 ## Overview
 
@@ -17,8 +55,8 @@ This study utilized independent datasets from XY and WZ sex chromosome systems a
 ### Tools and Methods
 
 - **Coverage Calculation**: Based on WGS data and compared between males and females.
-- **Heterozygosity Measurement**: Variants with quality ≥ 30 were used to calculate heterozygosity per contig.
-- **GC Content Calculation**: Custom Python script using PySam library.
+- **Heterozygosity Measurement**: Variants with quality ≥ 30 were used to calculate the observed heterozygosity per contig (heterozygous genotypes / called genotypes) in each sample.
+- **GC Content Calculation**: Custom Python script using PySam library, both for the contig sequence and for the reads of each sample.
 
 ## 2. Data Collection and Processing
 
@@ -45,6 +83,7 @@ This study utilized independent datasets from XY and WZ sex chromosome systems a
 ## 4. Feature Extraction
 
 - **Coverage**: Calculated with coverM 0.6.1, normalized as TPM, and assessed differential coverage.
+- **Differences**: For every feature, mean(female samples) − mean(male samples).
 - **Heterozygosity**: Extracted from VCF files and calculated per contig.
 - **GC Content**: Measured using a Python script with PySam library.
 
@@ -57,8 +96,9 @@ This study utilized independent datasets from XY and WZ sex chromosome systems a
 
 ### Training and Evaluation
 
-- **Cross-Validation**: Used to train and evaluate models with balanced class representation.
-- **Class Imbalance**: Addressed using class_weight='balanced' and SMOTE for resampling.
+- **Split**: Stratified 80/20 train/test split.
+- **Cross-Validation**: Hyperparameters tuned with 5-fold stratified cross-validation (macro F1) on the training set.
+- **Class Imbalance**: Addressed with SMOTE inside the cross-validation pipeline (scaler → SMOTE → model), so oversampling only uses training folds.
 
 ## 6. Performance Assessment
 
