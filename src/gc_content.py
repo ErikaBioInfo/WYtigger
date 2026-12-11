@@ -1,85 +1,77 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
+Calculate GC content per contig.
 
-This script calculates the GC content of sequences in a BAM file based on regions specified in a BED file. 
-GC content is a measure of the proportion of guanine (G) and cytosine (C) bases in the sequences.
+Two modes:
 
-Inputs:
-- BAM file: Contains alignment data with sequence reads.
-- BED file: Specifies regions of interest with chromosome, start, and end positions.
-- Output file: Where the GC content results are saved.
+  contig  GC content of each contig sequence in a FASTA file (property of the assembly).
+          python gc_content.py contig assembly.fna -o gc_contigs.csv
 
-Outputs:
-- A file with GC content percentages for each region specified in the BED file.
-  - Columns:
-    - `Region`: The original BED file line specifying the region (chromosome, start, end).
-    - `GC_Content`: The percentage of GC bases in the region. If no reads are present, 'No Reads' is reported.
+  reads   GC content of the reads of one sample aligned to each contig (BAM must be
+          coordinate-sorted and indexed). Unmapped, secondary and supplementary
+          alignments are skipped.
+          python gc_content.py reads sample.bam -o gc_sample.csv
 
-Author:
--Erika Castaneda
+GC is computed as (G + C) / (A + C + G + T) * 100, so N's and other ambiguity codes
+are ignored. Contigs without A/C/G/T bases (or without reads) get an empty value.
 
-Version:
-- Python 3.11.5
+Output: CSV with columns `Contig_ID` and `GC`.
 
-Usage:
-- python gc_content.py <bam_file> <bed_file> <output_file>
+Author: Erika Castaneda
 """
 
+import argparse
+
+import pandas as pd
 import pysam
-import sys
 
-def calculate_gc_content(bam_file, bed_file, output_file):
-    """
-    Calculate GC content for regions specified in a BED file based on reads in a BAM file.
 
-    Parameters:
-    - bam_file (str): Path to the BAM file containing alignment data.
-    - bed_file (str): Path to the BED file specifying regions of interest.
-    - output_file (str): Path to the output file where GC content results will be saved.
+def gc_counts(seq):
+    """Return (gc_bases, acgt_bases) for a sequence."""
+    seq = seq.upper()
+    gc = seq.count("G") + seq.count("C")
+    return gc, gc + seq.count("A") + seq.count("T")
 
-    Outputs:
-    - A file containing GC content percentages for each region specified in the BED file.
-      The output file will have the following columns:
-      - `Region`: The original BED file line specifying the region.
-      - `GC_Content`: The percentage of GC bases in the region. If no reads are present, 'No Reads' is reported.
-    """
-    try:
-        bam = pysam.AlignmentFile(bam_file, 'rb')
-        with open(bed_file) as bf, open(output_file, 'w') as out_file:
-            for line in bf:
-                line_parts = line.strip().split()
-                chr = line_parts[0]
-                start = int(line_parts[1])
-                end = int(line_parts[2])
 
-                read_data = bam.fetch(chr, start, end)
-                total_bases = 0
-                gc_bases = 0
+def gc_percent(gc, total):
+    return round(gc / total * 100, 4) if total else None
 
-                for read in read_data:
-                    seq = read.query_sequence
-                    total_bases += len(seq)
-                    gc_bases += len([x for x in seq if x == 'C' or x == 'G'])
 
-                if total_bases == 0:
-                    gc_percent = 'No Reads'
-                else:
-                    gc_percent = '{0:.2f}%'.format(float(gc_bases) / total_bases * 100)
+def gc_from_fasta(fasta_file):
+    rows = []
+    with pysam.FastxFile(fasta_file) as fasta:
+        for record in fasta:
+            gc, total = gc_counts(record.sequence)
+            rows.append((record.name, gc_percent(gc, total)))
+    return pd.DataFrame(rows, columns=["Contig_ID", "GC"])
 
-                out_file.write('{0}\t{1}\n'.format(line.strip(), gc_percent))
 
-    except Exception as e:
-        print(f"An error occurred: {e}")
-        sys.exit(1)
+def gc_from_bam(bam_file):
+    rows = []
+    with pysam.AlignmentFile(bam_file, "rb") as bam:
+        for contig in bam.references:
+            gc = total = 0
+            for read in bam.fetch(contig):
+                if read.is_unmapped or read.is_secondary or read.is_supplementary:
+                    continue
+                seq = read.query_sequence
+                if not seq:
+                    continue
+                g, t = gc_counts(seq)
+                gc += g
+                total += t
+            rows.append((contig, gc_percent(gc, total)))
+    return pd.DataFrame(rows, columns=["Contig_ID", "GC"])
+
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
-        print("Usage: python script.py <bam_file> <bed_file> <output_file>")
-        sys.exit(1)
+    parser = argparse.ArgumentParser(description="GC content per contig.")
+    parser.add_argument("mode", choices=["contig", "reads"],
+                        help="'contig': from a FASTA file; 'reads': from an indexed BAM file.")
+    parser.add_argument("input_file", help="FASTA (contig mode) or BAM (reads mode).")
+    parser.add_argument("-o", "--output_file", required=True, help="Output CSV file.")
+    args = parser.parse_args()
 
-    bam_file = sys.argv[1]
-    bed_file = sys.argv[2]
-    output_file = sys.argv[3]
-
-    calculate_gc_content(bam_file, bed_file, output_file)
+    result = gc_from_fasta(args.input_file) if args.mode == "contig" else gc_from_bam(args.input_file)
+    result.to_csv(args.output_file, index=False)

@@ -1,92 +1,94 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-    Calculate heterozygosity for each contig based on genotype data.
+Calculate observed heterozygosity per contig and per sample from genotype data.
 
-    Heterozygosity is defined as 1 minus the squared proportion of heterozygous genotypes.
-    The input file should be in tab-separated format with columns for Contig_id, Position, and genotypes.
+Observed heterozygosity (H_obs) of a contig in a sample is the proportion of its
+called genotypes that are heterozygous:
 
-    Parameters:
-    - input_file (str): Path to the input file in tab-separated format.
-      The file should have columns: Contig_id, Position, and one or more genotype columns.
-    - output_file (str): Path to the output CSV file where results will be saved.
+    H_obs = heterozygous genotypes / called genotypes
 
-    Outputs:
-    - A CSV file containing two columns:
-      - `Contig_ID`: Identifier for the contig.
-      - `Heterozygosity`: Calculated heterozygosity for the contig.
+Input: tab-separated genotypes as produced by
 
-    Author:
-    - Erika Castaneda
+    bcftools query -H -f '%CHROM\\t%POS[\\t%GT]\\n' variants.vcf
 
-    Version: Python 3.11.5
-    
-    Usage:
-        python calculate_heterozygosity.py input_file.tsv -o output_file.csv
+i.e. columns CHROM, POS and one GT column per sample. With -H the sample names are
+taken from the header line; without it the samples are named Sample_1, Sample_2, ...
 
+Genotype handling:
+- unphased (0/1) and phased (0|1) genotypes are both accepted;
+- missing genotypes (./., ., .|.) are not counted;
+- haploid calls (e.g. "1") are counted as homozygous;
+- a genotype is heterozygous when not all of its alleles are equal.
+
+Output: CSV with a `Contig_ID` column and one column per sample holding H_obs.
+
+Author: Erika Castaneda
+
+Usage:
+    python calculate_heterozygosity.py genotypes.tsv -o heterozygosity.csv
 """
 
 import argparse
+import re
+
 import pandas as pd
 
+
+def read_genotypes(input_file):
+    """Read the bcftools query output into a DataFrame (Contig_ID, Position, samples...)."""
+    with open(input_file) as fh:
+        first_line = fh.readline().rstrip("\n")
+
+    has_header = first_line.startswith("#")
+    df = pd.read_csv(input_file, sep="\t", header=None, dtype=str,
+                     skiprows=1 if has_header else 0, comment=None)
+    # A trailing tab in the format string produces an empty last column
+    df = df.dropna(axis=1, how="all")
+
+    n_samples = df.shape[1] - 2
+    if has_header:
+        # e.g. "# [1]CHROM\t[2]POS\t[3]SRR123:GT"
+        names = [re.sub(r"^#?\s*\[\d+\]", "", c).split(":")[0]
+                 for c in first_line.split("\t") if c.strip()]
+        samples = names[2:2 + n_samples]
+    else:
+        samples = [f"Sample_{i}" for i in range(1, n_samples + 1)]
+
+    df.columns = ["Contig_ID", "Position"] + samples
+    return df, samples
+
+
+def genotype_state(gt):
+    """Return 1 for heterozygous, 0 for homozygous/haploid, None for missing."""
+    if not isinstance(gt, str):
+        return None
+    alleles = re.split(r"[/|]", gt.strip())
+    if not alleles or any(a in ("", ".") for a in alleles):
+        return None
+    return int(len(set(alleles)) > 1)
+
+
 def calculate_heterozygosity(input_file, output_file):
-    """
-    Calculate heterozygosity for each contig based on genotype data.
-    
-    Parameters:
-    - input_file (str): Path to the input file in tab-separated format.
-    - output_file (str): Path to the output CSV file where results will be saved.
-    """
-    # Read the input file
-    df = pd.read_csv(input_file, sep='\t', header=None)
-    
-    # Assign column names
-    df.columns = ['Contig_id', 'Position'] + [f'Genotype_{i}' for i in range(1, len(df.columns) - 1)]
+    df, samples = read_genotypes(input_file)
 
-    # Initialize dictionaries to count homozygotes and heterozygotes per contig
-    homozygote_count = {}
-    heterozygote_count = {}
+    long = df.melt(id_vars=["Contig_ID", "Position"], value_vars=samples,
+                   var_name="Sample", value_name="GT")
+    long["het"] = long["GT"].map(genotype_state)
+    long = long.dropna(subset=["het"])
 
-    # Iterate over the rows of the DataFrame
-    for _, row in df.iterrows():
-        contig = row['Contig_id']
-        genotypes = row[2:]  # Adjusted to dynamically capture all genotype columns
-        
-        # Iterate over the genotypes in the row
-        for genotype in genotypes:
-            if isinstance(genotype, str) and genotype != './.':
-                alleles = genotype.split('/')
+    result = (long.groupby(["Contig_ID", "Sample"])["het"].mean()
+              .unstack("Sample")
+              .reindex(columns=samples)
+              .reset_index())
+    result.columns.name = None
+    result.to_csv(output_file, index=False)
+    return result
 
-                # Ensure there are at least two alleles before unpacking
-                if len(alleles) >= 2:
-                    allele_1, allele_2 = alleles
-
-                    # Increment the count of homozygotes and heterozygotes per contig
-                    homozygote_count[contig] = homozygote_count.get(contig, 0) + (allele_1 == allele_2)
-                    heterozygote_count[contig] = heterozygote_count.get(contig, 0) + (allele_1 != allele_2)
-
-    # Calculate heterozygosity and store results in a DataFrame
-    result_data = []
-    for contig in homozygote_count:
-        total_genotypes = homozygote_count[contig] + heterozygote_count[contig]
-        if total_genotypes > 0:
-            heterozygosity = 1 - (heterozygote_count[contig] / total_genotypes) ** 2
-            result_data.append([contig, heterozygosity])
-        else:
-            result_data.append([contig, None])  # Handle cases with no genotypes
-
-    # Save the results to a CSV file
-    result_df = pd.DataFrame(result_data, columns=['Contig_ID', 'Heterozygosity'])
-    result_df.to_csv(output_file, index=False)
 
 if __name__ == "__main__":
-    # Configure the command-line argument parser
-    parser = argparse.ArgumentParser(description='Calculate heterozygosity for contigs.')
-    parser.add_argument('input_file', help='Input file (format: Contig_id Position Genotype).')
-    parser.add_argument('-o', '--output_file', default='output.csv', help='Output CSV file.')
-
-    # Parse the arguments
+    parser = argparse.ArgumentParser(description="Observed heterozygosity per contig and sample.")
+    parser.add_argument("input_file", help="bcftools query output: CHROM, POS, one GT column per sample.")
+    parser.add_argument("-o", "--output_file", default="heterozygosity.csv", help="Output CSV file.")
     args = parser.parse_args()
-
-    # Call the function to calculate heterozygosity
     calculate_heterozygosity(args.input_file, args.output_file)
