@@ -1,216 +1,136 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-
 """
-Title: Genomic Data Preprocessing and Merging Script
-Filename: data_preprocessing.py
+Genomic Data Preprocessing and Merging Script
 
-Description:
-This script processes genomic datasets by merging coverage, heterozygosity, and GC
- content data from multiple sources. It calculates differential metrics between male 
- and female samples, cleans the data, and prepares it for further analysis. 
- The script also filters contigs belonging to multiple chromosomes.
+Merges per-sample coverage (TPM), observed heterozygosity and GC content into one
+feature table per contig, computes female - male differences and labels contigs
+on sex chromosomes.
 
-Input:
-- Coverage files (CSV format): Contains coverage data for multiple samples.
-  Example:
-    - cov_SRR11567976.csv
-    - cov_SRR13996603.csv
-    - cov_SRR19888834.csv
-    - cov_SRR19888872.csv
-    - cov_SRR19888877.csv
-    - cov_SRR8893602.csv
+For each metric the difference is mean(female samples) - mean(male samples);
+missing values are ignored in the means.
 
-- Heterozygosity files (CSV format): Contains heterozygosity data for the same set of samples.
-  Example:
-    - sample1.csv
-    - sample2.csv
-    - sample3.csv
-    - sample4.csv
-    - sample5.csv
-    - sample6.csv
+Inputs:
+- --samples         TSV with columns `sample` and `sex` (F/M).
+- --classification  CSV from clean_classification.R (Chromosomes, Contig_ID).
+- --coverage        one CoverM `contig --methods tpm` TSV per sample, in the order of
+                    the sample sheet (first column contig, second column TPM).
+- --heterozygosity  CSV from calculate_heterozygosity.py (Contig_ID + one column per sample).
+- --gc-reads        one `gc_content.py reads` CSV per sample, in sample-sheet order.
+- --gc-contig       `gc_content.py contig` CSV for the assembly.
+- --system          XY or ZW: which chromosomes are labelled as sex-linked (class 1).
 
-- GC Content files (Tab-separated format): Contains GC content data for each sample.
-  Example:
-    - srr_1156.txt
-    - srr_1399.txt
-    - srr_198834.txt
-    - srr_198872.txt
-    - srr_1988.txt
-    - srr_8893.txt
+Outputs (in --outdir):
+- coverage_dif.csv, heterozygosity_dif.csv, gc_dif.csv: per-contig differences.
+- features.csv: Chromosomes, Contig_ID, coverage_dif, Heterozygosity_dif, GC_dif, GC, class.
 
-- Classification file (CSV format): Contains classification information (chromosomes, contig IDs, etc.).
-  Example:
-    - clean_classified.csv
-
-Output:
-- Merged dataset including differential coverage, heterozygosity, and GC content metrics.
-  Files generated:
-    - xy_coverage.csv: Differential coverage between male and female samples.
-    - xy_heterozygosity.csv: Differential heterozygosity.
-    - xy_gcDif.csv: Differential GC content.
-    - xy_data.csv: Final merged dataset combining all metrics.
-    
-- Statistics and summary outputs such as:
-    - Number of contigs that belong to more than one chromosome.
-
-Authors:
-- Main Author: Erika Castaneda
-
-Version:
-- Python 3.11.5
+Author: Erika Castaneda
 
 Usage:
-To run this script, ensure all input files are located in the correct directory. Then, execute it using Python:
-
+    python data_preprocessing.py --samples samples.tsv --classification clean_classified.csv \\
+        --coverage cov/S1.tsv cov/S2.tsv ... --heterozygosity heterozygosity.csv \\
+        --gc-reads gc/S1.csv gc/S2.csv ... --gc-contig gc_contigs.csv --system XY --outdir results
 """
 
-# Import necessary packages
+import argparse
 import os
+
 import pandas as pd
-import numpy as np
+
+SEX_CHROMOSOMES = {"XY": {"X", "Y"}, "ZW": {"Z", "W"}}
 
 
-# Load datasets
-# Coverage data for multiple samples
-SRR11567976 = pd.read_csv('cov_SRR11567976.csv', delimiter=',')
-SRR13996603 = pd.read_csv('cov_SRR13996603.csv', delimiter=',')
-SRR19888834 = pd.read_csv('cov_SRR19888834.csv', delimiter=',')
-SRR19888872 = pd.read_csv('cov_SRR19888872.csv', delimiter=',')
-SRR19888877 = pd.read_csv('cov_SRR19888877.csv', delimiter=',')
-SRR8893602 = pd.read_csv('cov_SRR8893602.csv', delimiter=',')
+def per_sample_table(files, samples, reader):
+    """Build a Contig_ID x sample table from one file per sample."""
+    if len(files) != len(samples):
+        raise ValueError(f"Expected {len(samples)} files (one per sample), got {len(files)}")
+    table = None
+    for sample, path in zip(samples, files):
+        df = reader(path).rename(columns={"value": sample})
+        table = df if table is None else table.merge(df, on="Contig_ID", how="outer")
+    return table
 
-# Heterozygosity data
-h_SRR11567976 = pd.read_csv('sample1.csv', delimiter=',')
-h_SRR13996603 = pd.read_csv('sample2.csv', delimiter=',')
-h_SRR19888834 = pd.read_csv('sample3.csv', delimiter=',')
-h_SRR19888872 = pd.read_csv('sample4.csv', delimiter=',')
-h_SRR19888877 = pd.read_csv('sample5.csv', delimiter=',')
-h_SRR8893602 = pd.read_csv('sample6.csv', delimiter=',')
 
-# GC content data
-gc_SRR11567976 = pd.read_csv('srr_1156.txt', delimiter='\t', header=None)
-gc_SRR13996603 = pd.read_csv('srr_1399.txt', delimiter='\t', header=None)
-gc_SRR19888834 = pd.read_csv('srr_198834.txt', delimiter='\t', header=None)
-gc_SRR19888872 = pd.read_csv('srr_198872.txt', delimiter='\t', header=None)
-gc_SRR19888877 = pd.read_csv('srr_1988.txt', delimiter='\t', header=None)
-gc_SRR8893602 = pd.read_csv('srr_8893.txt', delimiter='\t', header=None)
+def read_coverage(path):
+    df = pd.read_csv(path, sep="\t")
+    df = df.iloc[:, :2]
+    df.columns = ["Contig_ID", "value"]
+    return df
 
-# Classification data
-classification = pd.read_csv('clean_classified.csv')
 
-# Merging Coverage Data
-# Create a dictionary to hold the coverage data for different samples
-list_dataframes = {
-    'SRR11567976': SRR11567976,
-    'SRR13996603': SRR13996603,
-    'SRR19888834': SRR19888834,
-    'SRR19888872': SRR19888872,
-    'SRR19888877': SRR19888877,
-    'SRR8893602': SRR8893602
-}
+def read_gc(path):
+    df = pd.read_csv(path)
+    return df.rename(columns={"GC": "value"})[["Contig_ID", "value"]]
 
-# Prepare dataset for coverage difference analysis
-dataset_CC = classification[['Chromosomes', 'Contig_ID']]
-merged_dataset = None
 
-# Merge all sample dataframes on 'Contig_ID'
-for name_sample, df in list_dataframes.items():
-    if merged_dataset is None:
-        merged_dataset = df.copy()
-    else:
-        merged_dataset = pd.merge(merged_dataset, df, on='Contig_ID', how='left')
+def female_minus_male(table, females, males, name):
+    out = table[["Contig_ID"]].copy()
+    out[name] = table[females].mean(axis=1) - table[males].mean(axis=1)
+    return out
 
-# Combine with chromosome and contig data
-xy_coverage = pd.merge(dataset_CC, merged_dataset, on='Contig_ID', how='left')
 
-# Calculate differential coverage between male and female samples
-male_columns = ['SRR13996603_no_duplicates TPM', 'SRR11567976_no_duplicates TPM', 'SRR8893602_no_duplicates TPM']
-female_columns = ['SRR19888877_no_repeats TPM', 'SRR19888872_no_duplicates TPM', 'SRR19888834_no_duplicates TPM']
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--samples", required=True)
+    parser.add_argument("--classification", required=True)
+    parser.add_argument("--coverage", nargs="+", required=True)
+    parser.add_argument("--heterozygosity", required=True)
+    parser.add_argument("--gc-reads", nargs="+", required=True)
+    parser.add_argument("--gc-contig", required=True)
+    parser.add_argument("--system", choices=sorted(SEX_CHROMOSOMES), required=True)
+    parser.add_argument("--outdir", default=".")
+    args = parser.parse_args()
 
-# Compute the coverage difference
-xy_coverage['coverage_dif'] = (xy_coverage[female_columns].mean(axis=1) - xy_coverage[male_columns].mean(axis=1)) / 3
-xy_coverage = xy_coverage[['Chromosomes', 'Contig_ID', 'coverage_dif']]
+    os.makedirs(args.outdir, exist_ok=True)
 
-# Merging Heterozygosity Data
-# Dictionary of heterozygosity dataframes for different samples
-list_dataframes_h = {
-    'SRR11567976': h_SRR11567976,
-    'SRR13996603': h_SRR13996603,
-    'SRR19888834': h_SRR19888834,
-    'SRR19888872': h_SRR19888872,
-    'SRR19888877': h_SRR19888877,
-    'SRR8893602': h_SRR8893602
-}
+    sample_sheet = pd.read_csv(args.samples, sep="\t", dtype=str)
+    samples = sample_sheet["sample"].tolist()
+    sex = sample_sheet["sex"].str.upper()
+    females = sample_sheet.loc[sex == "F", "sample"].tolist()
+    males = sample_sheet.loc[sex == "M", "sample"].tolist()
+    if not females or not males:
+        raise ValueError("The sample sheet needs at least one female (F) and one male (M) sample")
 
-merged_dataset_h = None
+    classification = pd.read_csv(args.classification)[["Chromosomes", "Contig_ID"]]
+    multi = classification.groupby("Contig_ID")["Chromosomes"].nunique()
+    if (multi > 1).any():
+        raise ValueError(f"{(multi > 1).sum()} contigs are assigned to more than one chromosome")
 
-# Merge all heterozygosity dataframes on 'Contig_ID'
-for name_sample, df in list_dataframes_h.items():
-    if merged_dataset_h is None:
-        merged_dataset_h = df.copy()
-    else:
-        merged_dataset_h = pd.merge(merged_dataset_h, df, on='Contig_ID', how='left', suffixes=('', f'_{name_sample}'))
+    # Coverage (TPM)
+    coverage = per_sample_table(args.coverage, samples, read_coverage)
+    coverage_dif = female_minus_male(coverage, females, males, "coverage_dif")
 
-# Combine with chromosome and contig data
-xy_heterozigosity = pd.merge(dataset_CC, merged_dataset_h, on='Contig_ID', how='left')
+    # Observed heterozygosity
+    heterozygosity = pd.read_csv(args.heterozygosity)
+    missing = [s for s in samples if s not in heterozygosity.columns]
+    if missing:
+        raise ValueError(f"Samples missing from {args.heterozygosity}: {missing}")
+    heterozygosity_dif = female_minus_male(heterozygosity, females, males, "Heterozygosity_dif")
 
-# Calculate differential heterozygosity between male and female samples
-male_columns_h = ['Heterozigosity', 'Heterozigosity_SRR13996603', 'Heterozigosity_SRR8893602']
-female_columns_h = ['Heterozigosity_SRR19888834', 'Heterozigosity_SRR19888872', 'Heterozigosity_SRR19888877']
+    # GC content of the reads, and of the contig sequence
+    gc_reads = per_sample_table(args.gc_reads, samples, read_gc)
+    gc_dif = female_minus_male(gc_reads, females, males, "GC_dif")
+    gc_contig = pd.read_csv(args.gc_contig)[["Contig_ID", "GC"]]
 
-# Compute heterozygosity difference
-xy_heterozigosity['Heterozigosity_dif'] = (xy_heterozigosity[female_columns_h].sum(axis=1) - xy_heterozigosity[male_columns_h].sum(axis=1)) / 3
-xy_heterozigosity = xy_heterozigosity[['Contig_ID', 'Heterozigosity_dif']].dropna()
+    coverage_dif.to_csv(os.path.join(args.outdir, "coverage_dif.csv"), index=False)
+    heterozygosity_dif.to_csv(os.path.join(args.outdir, "heterozygosity_dif.csv"), index=False)
+    gc_dif.to_csv(os.path.join(args.outdir, "gc_dif.csv"), index=False)
 
-# Merging GC Content Data
-header = ["Contig_ID", "Start", "End", "GC"]
+    features = (classification
+                .merge(coverage_dif, on="Contig_ID", how="left")
+                .merge(heterozygosity_dif, on="Contig_ID", how="left")
+                .merge(gc_dif, on="Contig_ID", how="left")
+                .merge(gc_contig, on="Contig_ID", how="left"))
+    n_before = len(features)
+    features = features.dropna()
 
-list_dataframes_gc = {
-    'SRR11567976': gc_SRR11567976,
-    'SRR13996603': gc_SRR13996603,
-    'SRR19888834': gc_SRR19888834,
-    'SRR19888872': gc_SRR19888872,
-    'SRR19888877': gc_SRR19888877,
-    'SRR8893602': gc_SRR8893602
-}
+    chrom = features["Chromosomes"].astype(str).str.replace(r"^chr", "", regex=True)
+    features["class"] = chrom.isin(SEX_CHROMOSOMES[args.system]).astype(int)
 
-merged_dataset_gc = None
+    features.to_csv(os.path.join(args.outdir, "features.csv"), index=False)
+    print(f"Contigs classified: {n_before}; with all features: {len(features)}")
+    print(f"Class counts:\n{features['class'].value_counts().to_string()}")
 
-# Merge all GC content dataframes on 'Contig_ID'
-for name_sample, df in list_dataframes_gc.items():
-    df.columns = header  # Assign headers
-    if merged_dataset_gc is None:
-        merged_dataset_gc = df.copy()
-    else:
-        merged_dataset_gc = pd.merge(merged_dataset_gc, df, on='Contig_ID', how='left', suffixes=('', f'_{name_sample}'))
 
-# Remove '%' from GC content and convert to float
-xy_gc_columns = [col for col in merged_dataset_gc.columns if col.startswith('GC')]
-merged_dataset_gc[xy_gc_columns] = merged_dataset_gc[xy_gc_columns].apply(lambda x: x.str.replace('%', '').astype(float))
-
-# Calculate differential GC content between male and female samples
-male_columns_gc = ['GC', 'GC_SRR13996603', 'GC_SRR8893602']
-female_columns_gc = ['GC_SRR19888834', 'GC_SRR19888872', 'GC_SRR19888877']
-
-# Compute GC content difference
-merged_dataset_gc['GC_dif'] = (merged_dataset_gc[female_columns_gc].sum(axis=1) - merged_dataset_gc[male_columns_gc].sum(axis=1)) / 3
-xy_gcDif = merged_dataset_gc[['Contig_ID', 'GC_dif']]
-
-# Merging Coverage, Heterozygosity, and GC Content into Final Dataset
-xy_data = pd.merge(xy_coverage, xy_heterozigosity, on='Contig_ID', how='left')
-xy_data = pd.merge(xy_data, xy_gcDif, on='Contig_ID', how='left')
-xy_data = xy_data.dropna()
-
-# Classification: Label contigs belonging to chromosomes X or Y
-xy_data['class'] = xy_data['Chromosomes'].str.contains('X|Y').astype(int)
-
-# Group by Contig_ID and compute GC mean
-grouped_gc_xy = merged_dataset_gc.groupby('Contig_ID')['GC'].mean().reset_index()
-
-# Filter contigs belonging to more than one chromosome
-contig_chromosomes_counts = xy_data.groupby('Contig_ID')['Chromosomes'].nunique()
-contigs_multiple_chromosomes = contig_chromosomes_counts[contig_chromosomes_counts > 1]
-num_contigs_multiple_chromosomes = len(contigs_multiple_chromosomes)
-
-print("Number of contigs belonging to more than one chromosome:", num_contigs_multiple_chromosomes)
+if __name__ == "__main__":
+    main()

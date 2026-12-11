@@ -1,145 +1,148 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Description
-This script generates various plots to visualize differences in coverage, heterozygosity, 
-and GC content between females and males based on processed genomic data. It includes 
-scatter plots with normalized values and confidence intervals, as well as class proportions.
+Plot female - male differences in coverage, heterozygosity and GC content per chromosome.
 
-Inputs
-    xy_data (DataFrame):
-        Contains genomic data with columns for chromosomes, coverage difference, 
-        heterozygosity difference, GC difference, and class labels.
-        Required columns: 'Chromosomes', 'coverage_dif', 'Heterozygosity_dif', 'GC_dif', 'class'.
-Outputs
-    Graphs in .jpg and .pdf formats:
-        scatter_plot_coverage.jpg: Scatter plot of normalized coverage differences between females and males.
-        scatter_plot_coverage.pdf: PDF version of the scatter plot for coverage differences.
-        scatter_plot_heterozygosity.pdf: Scatter plot of normalized heterozygosity differences between females and males.
-        scatter_plot_GC.pdf: Scatter plot of normalized GC content differences between females and males.
-Versions
-    Version Python 3.11.5
+For each metric, values are trimmed of extreme outliers, rescaled to [-1, 1] and drawn
+per chromosome, with the per-chromosome mean and its 95% confidence interval on top.
+Also plots the class balance.
 
-Usage
-    Prepare Data: Ensure xy_data is correctly processed and contains the required columns.
-    Run Script: Execute the script in a Python environment with the necessary libraries installed.
+Input:
+    features.csv from data_preprocessing.py, with columns
+    Chromosomes, coverage_dif, Heterozygosity_dif, GC_dif, class.
+
+Outputs (in --outdir):
+    scatter_plot_coverage.pdf, scatter_plot_heterozygosity.pdf, scatter_plot_GC.pdf,
+    class_count.pdf
+
+Author: Erika Castaneda
+
+Usage:
+    python graphs.py features.csv --outdir results/plots
 """
-import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
-import seaborn as sns
-from scipy.stats import t
-from sklearn.preprocessing import MinMaxScaler, Normalize
-from matplotlib.cm import ScalarMappable
 
-# Function to read and preprocess data
+import argparse
+import os
+import re
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+import seaborn as sns  # noqa: E402
+from matplotlib.cm import ScalarMappable  # noqa: E402
+from matplotlib.colors import Normalize  # noqa: E402
+from scipy.stats import t  # noqa: E402
+from sklearn.preprocessing import MinMaxScaler  # noqa: E402
+
+SEX_CHROMOSOMES = ["X", "Y", "Z", "W"]
+
+
 def read_and_preprocess_data(file_path):
-    # Load data from CSV file
     data = pd.read_csv(file_path)
-    
-    # Define chromosome mapping
-    mapping = {
-        'chr1': '1', 'chr2': '2', 'chr3': '3', 'chr4': '4', 'chr5': '5', 'chr6': '6', 'chr7': '7', 'chr8': '8', 'chr9': '9',
-        'chr10': '10', 'chr11': '11', 'chr12': '12', 'chr13': '13', 'chr14': '14', 'chr15': '15', 'chr16': '16', 'chr17': '17',
-        'chr18': '18', 'chr19': '19', 'chr20': '20', 'chr21': '21', 'chr22': '22', 'chrY': 'Y', 'chrX': 'X', 'chrUn': 'Un'
-    }
-    
-    # Replace values in the 'Chromosomes' column using the mapping
-    data['Chromosomes'] = data['Chromosomes'].replace(mapping)
-    
+    # chr1 -> 1, chrX -> X, chrUn -> Un
+    data["Chromosomes"] = data["Chromosomes"].astype(str).str.replace(r"^chr", "", regex=True)
     return data
 
-# Define custom order for chromosomes
-custom_order = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15',
-                '16', '17', '18', '19', '20', '21', '22', 'X', 'Y', 'Un']
 
-# Function to calculate confidence intervals
-def calculate_confidence_intervals(data, column, confidence=0.95):
-    ci_values = []
-    for chromosome, group_data in data.groupby('Chromosomes'):
-        n = len(group_data)
-        mean_diff = group_data[column].mean()
-        std_diff = group_data[column].std()
-        margin_of_error = t.ppf((1 + confidence) / 2, n - 1) * (std_diff / np.sqrt(n))
-        ci_values.append((chromosome, mean_diff, margin_of_error))
-    
-    ci_df = pd.DataFrame(ci_values, columns=['Chromosomes', 'Mean_diff', 'Margin_of_error'])
-    ci_df['CI_lower'] = ci_df['Mean_diff'] - ci_df['Margin_of_error']
-    ci_df['CI_upper'] = ci_df['Mean_diff'] + ci_df['Margin_of_error']
-    return ci_df
+def chromosome_order(chromosomes):
+    """Numeric chromosomes first, then sex chromosomes, then everything else."""
+    names = set(chromosomes)
+    numeric = sorted((c for c in names if re.fullmatch(r"\d+", c)), key=int)
+    sex = [c for c in SEX_CHROMOSOMES if c in names]
+    other = sorted(names - set(numeric) - set(sex))
+    return numeric + sex + other
 
-# Function to plot normalized scatter plots
-def plot_normalized_scatter(data, column, output_file, title, ylabel):
-    # Filter out outliers
-    Q1 = data[column].quantile(0.01)
-    Q3 = data[column].quantile(0.99)
-    IQR = Q3 - Q1
-    lower_bound = Q1 - 1.5 * IQR
-    upper_bound = Q3 + 1.5 * IQR
-    filtered_data = data[(data[column] >= lower_bound) & (data[column] <= upper_bound)]
-    
-    # Normalize data
+
+def confidence_intervals(data, column, confidence=0.95):
+    """Mean and confidence interval of `column` per chromosome."""
+    rows = []
+    for chromosome, group in data.groupby("Chromosomes", observed=True):
+        n = len(group)
+        mean = group[column].mean()
+        if n > 1:
+            margin = t.ppf((1 + confidence) / 2, n - 1) * group[column].std() / np.sqrt(n)
+        else:
+            margin = np.nan
+        rows.append((chromosome, mean, mean - margin, mean + margin))
+    return pd.DataFrame(rows, columns=["Chromosomes", "Mean", "CI_lower", "CI_upper"])
+
+
+def plot_normalized_scatter(data, column, output_file, title, ylabel, order):
+    # Drop extreme outliers: outside the 1st-99th percentile range widened by 1.5x
+    low, high = data[column].quantile([0.01, 0.99])
+    spread = high - low
+    filtered = data[(data[column] >= low - 1.5 * spread) & (data[column] <= high + 1.5 * spread)].copy()
+
     scaler = MinMaxScaler(feature_range=(-1, 1))
-    filtered_data[f'{column}_normalized'] = scaler.fit_transform(filtered_data[column].values.reshape(-1, 1))
-    filtered_data['CI_lower_normalized'] = scaler.fit_transform(filtered_data['CI_lower'].values.reshape(-1, 1))
-    filtered_data['CI_upper_normalized'] = scaler.fit_transform(filtered_data['CI_upper'].values.reshape(-1, 1))
+    filtered["normalized"] = scaler.fit_transform(filtered[[column]]).ravel()
 
-    # Convert 'Chromosomes' to a categorical type with custom order
-    filtered_data['Chromosomes'] = pd.Categorical(filtered_data['Chromosomes'], categories=custom_order, ordered=True)
-    filtered_data = filtered_data.sort_values('Chromosomes')
+    filtered["Chromosomes"] = pd.Categorical(filtered["Chromosomes"], categories=order, ordered=True)
+    x = filtered["Chromosomes"].cat.codes.to_numpy()
+    jitter = np.random.default_rng(42).uniform(-0.2, 0.2, size=len(x))
 
-    # Define color mapping
     cmap = sns.diverging_palette(240, 10, as_cmap=True)
     norm = Normalize(-1, 1)
-    colors = cmap(norm(filtered_data[f'{column}_normalized']))
 
-    # Plot scatter plot
-    plt.figure(figsize=(30, 8))
-    scatter = plt.scatter(filtered_data['Chromosomes'], filtered_data[f'{column}_normalized'], c=colors, s=40)
-    plt.xticks(rotation=45, ha='center', fontsize=20)
-    plt.xlabel('Chromosomes', fontsize=24)
-    plt.ylabel(ylabel, fontsize=24)
-    plt.title(title, fontsize=24)
+    fig, ax = plt.subplots(figsize=(30, 8))
+    ax.scatter(x + jitter, filtered["normalized"], c=cmap(norm(filtered["normalized"])), s=40)
 
-    # Add colorbar
+    ci = confidence_intervals(filtered, "normalized")
+    ci_x = pd.Categorical(ci["Chromosomes"], categories=order).codes
+    ax.errorbar(ci_x, ci["Mean"], yerr=[ci["Mean"] - ci["CI_lower"], ci["CI_upper"] - ci["Mean"]],
+                fmt="o", color="black", capsize=6, markersize=8, label="Mean ± 95% CI")
+
+    ax.set_xticks(range(len(order)))
+    ax.set_xticklabels(order, rotation=45, ha="center", fontsize=20)
+    ax.set_xlabel("Chromosomes", fontsize=24)
+    ax.set_ylabel(ylabel, fontsize=24)
+    ax.set_title(title, fontsize=24)
+    ax.legend(fontsize=18)
+
     sm = ScalarMappable(cmap=cmap, norm=norm)
     sm.set_array([])
-    cbar = plt.colorbar(sm, ax=plt.gca())
-    cbar.set_label('Normalized Value', fontsize=18)
+    cbar = fig.colorbar(sm, ax=ax)
+    cbar.set_label("Normalized Value", fontsize=18)
     cbar.ax.tick_params(labelsize=18)
 
-    plt.savefig(output_file, dpi=600, bbox_inches='tight')
-    plt.show()
+    fig.savefig(output_file, dpi=600, bbox_inches="tight")
+    plt.close(fig)
 
-# Main execution
+
+def plot_class_count(data, output_file):
+    class_count = data["class"].value_counts().reindex([0, 1], fill_value=0)
+    print(f"Class 0: {class_count[0]}")
+    print(f"Class 1: {class_count[1]}")
+    if class_count[1]:
+        print(f"Proportion: {round(class_count[0] / class_count[1], 2)}:1")
+
+    fig, ax = plt.subplots(figsize=(10, 6))
+    class_count.plot(kind="bar", title="Count of Each Class", ax=ax)
+    ax.set_xlabel("Class")
+    ax.set_ylabel("Count")
+    fig.savefig(output_file, bbox_inches="tight")
+    plt.close(fig)
+
+
 if __name__ == "__main__":
-    # Read and preprocess data
-    file_path = 'data.csv'  # Replace with your file path
-    xy_data = read_and_preprocess_data(file_path)
+    parser = argparse.ArgumentParser(description="Plot feature differences per chromosome.")
+    parser.add_argument("input_file", help="features.csv from data_preprocessing.py")
+    parser.add_argument("--outdir", default=".")
+    args = parser.parse_args()
+    os.makedirs(args.outdir, exist_ok=True)
 
-    # Calculate confidence intervals for each metric
-    coverage_ci = calculate_confidence_intervals(xy_data, 'coverage_dif', confidence=0.95)
-    heterozygosity_ci = calculate_confidence_intervals(xy_data, 'Heterozygosity_dif', confidence=0.95)
-    gc_ci = calculate_confidence_intervals(xy_data, 'GC_dif', confidence=0.95)
+    data = read_and_preprocess_data(args.input_file)
+    order = chromosome_order(data["Chromosomes"])
 
-    # Merge data with confidence intervals
-    coverage_data = xy_data.merge(coverage_ci[['Chromosomes', 'CI_lower', 'CI_upper']], on='Chromosomes')
-    heterozygosity_data = xy_data.merge(heterozygosity_ci[['Chromosomes', 'CI_lower', 'CI_upper']], on='Chromosomes')
-    gc_data = xy_data.merge(gc_ci[['Chromosomes', 'CI_lower', 'CI_upper']], on='Chromosomes')
+    plots = [
+        ("coverage_dif", "scatter_plot_coverage.pdf", "Coverage Difference by Chromosome", "Coverage Difference"),
+        ("Heterozygosity_dif", "scatter_plot_heterozygosity.pdf", "Heterozygosity Difference by Chromosome",
+         "Heterozygosity Difference"),
+        ("GC_dif", "scatter_plot_GC.pdf", "GC Content Difference by Chromosome", "GC Difference"),
+    ]
+    for column, filename, title, ylabel in plots:
+        plot_normalized_scatter(data, column, os.path.join(args.outdir, filename), title, ylabel, order)
 
-    # Plot graphs
-    plot_normalized_scatter(coverage_data, 'coverage_dif', 'scatter_plot_coverage.pdf', 'Coverage Difference by Chromosome', 'Coverage Difference')
-    plot_normalized_scatter(heterozygosity_data, 'Heterozygosity_dif', 'scatter_plot_heterozygosity.pdf', 'Heterozygosity Difference by Chromosome', 'Heterozygosity Difference')
-    plot_normalized_scatter(gc_data, 'GC_dif', 'scatter_plot_GC.pdf', 'GC Content Difference by Chromosome', 'GC Difference')
-
-    # Plot class proportion
-    class_count = xy_data['class'].value_counts()
-    print(f'Class 0: {class_count[0]}')
-    print(f'Class 1: {class_count[1]}')
-    print(f'Proportion: {round(class_count[0] / class_count[1], 2)}:1')
-
-    plt.figure(figsize=(10, 6))
-    class_count.plot(kind='bar', title='Count of Each Class')
-    plt.xlabel('Class')
-    plt.ylabel('Count')
-    plt.show()
+    plot_class_count(data, os.path.join(args.outdir, "class_count.pdf"))
