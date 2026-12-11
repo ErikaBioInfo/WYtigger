@@ -1,139 +1,316 @@
-# Snakefile
+# WYtigger: identify autosomal and sex-linked contigs with machine learning
+#
+# Run:
+#   snakemake --use-conda --cores 20
+#   snakemake --use-conda --cores 20 --configfile my_config.yaml
+#
+# Pipeline: FastQC + Trimmomatic -> RepeatMasker -> bwa mem -> Picard MarkDuplicates
+#   -> CoverM (coverage), bcftools (heterozygosity), pysam (GC content)
+#   -> contig classification (R) -> feature table -> plots + ML models
 
-import glob
+import csv
 import os
 
-# Load configuration to get the input folder from config.yaml
 configfile: "config.yaml"
 
-# Define the directory with the input samples
-INPUT_FOLDER = config["input_folder"]
+R = config["results_dir"]
+SRC = os.path.join(workflow.basedir, "src")
+ASSEMBLY = config["assembly"]
+MASKED = f"{R}/assembly/assembly.masked.fna"
 
-# Automatically detect all sample files in the input folder
-SAMPLES = [os.path.basename(f).replace("_1.fastq.gz", "") for f in glob.glob(os.path.join(INPUT_FOLDER, "*_1.fastq.gz"))]
+with open(config["samples"]) as fh:
+    SAMPLE_SHEET = {row["sample"]: row for row in csv.DictReader(fh, delimiter="\t")}
+SAMPLES = list(SAMPLE_SHEET)
 
-# Rule to perform quality check with FastQC
+wildcard_constraints:
+    sample="|".join(SAMPLES)
+
+
+rule all:
+    input:
+        expand(f"{R}/fastqc/{{sample}}", sample=SAMPLES),
+        f"{R}/classification/classification_plot.pdf",
+        f"{R}/plots/class_count.pdf",
+        f"{R}/ml/model_metrics.csv",
+
+
+# ---------------------------------------------------------------- read QC
 rule quality_check:
     input:
-        fasta=os.path.join(INPUT_FOLDER, "{sample}_1.fastq.gz")
+        r1=lambda wc: SAMPLE_SHEET[wc.sample]["r1"],
+        r2=lambda wc: SAMPLE_SHEET[wc.sample]["r2"],
     output:
-        folder="fastqc/{sample}/"
+        directory(f"{R}/fastqc/{{sample}}"),
+    log:
+        f"{R}/logs/fastqc/{{sample}}.log",
+    conda:
+        "envs/qc.yaml"
+    threads: 2
     shell:
-        "fastqc {input} -o {output}"
+        "mkdir -p {output} && fastqc -t {threads} -o {output} {input.r1} {input.r2} > {log} 2>&1"
 
-# Rule for quality trimming and adapter clipping with Trimmomatic
+
 rule quality_trimming:
     input:
-        sample1=os.path.join(INPUT_FOLDER, "{sample}_1.fastq.gz"),
-        sample2=os.path.join(INPUT_FOLDER, "{sample}_2.fastq.gz")
+        r1=lambda wc: SAMPLE_SHEET[wc.sample]["r1"],
+        r2=lambda wc: SAMPLE_SHEET[wc.sample]["r2"],
     output:
-        paired1="trimmed/{sample}_1_paired.fastq.gz",
-        unpaired1="trimmed/{sample}_1_unpaired.fastq.gz",
-        paired2="trimmed/{sample}_2_paired.fastq.gz",
-        unpaired2="trimmed/{sample}_2_unpaired.fastq.gz"
+        paired1=f"{R}/trimmed/{{sample}}_1_paired.fastq.gz",
+        unpaired1=f"{R}/trimmed/{{sample}}_1_unpaired.fastq.gz",
+        paired2=f"{R}/trimmed/{{sample}}_2_paired.fastq.gz",
+        unpaired2=f"{R}/trimmed/{{sample}}_2_unpaired.fastq.gz",
     params:
-        adapters="TruSeq3-PE.fa"
-    threads: 10
+        adapters=config["adapters"],
+    log:
+        f"{R}/logs/trimmomatic/{{sample}}.log",
+    conda:
+        "envs/qc.yaml"
+    threads: config["threads"]["trimming"]
     shell:
         """
-        trimmomatic PE -phred33 -threads {threads} {input.sample1} {input.sample2} \
-        {output.paired1} {output.unpaired1} {output.paired2} {output.unpaired2} \
-        ILLUMINACLIP:{params.adapters}:2:30:10 LEADING:3 TRAILING:3 \
-        SLIDINGWINDOW:4:15 MINLEN:36
+        trimmomatic PE -phred33 -threads {threads} {input.r1} {input.r2} \
+            {output.paired1} {output.unpaired1} {output.paired2} {output.unpaired2} \
+            ILLUMINACLIP:{params.adapters}:2:30:10 LEADING:3 TRAILING:3 \
+            SLIDINGWINDOW:4:15 MINLEN:36 > {log} 2>&1
         """
 
-# Rule for repeat removal using RepeatMasker
+
+# ---------------------------------------------------------------- assembly
 rule remove_repeats:
     input:
-        fasta=os.path.join(INPUT_FOLDER, "de_novo_assambly_sample.fna")
+        ASSEMBLY,
     output:
-        masked_fasta="masked/de_novo_assambly_sample_masked.fna"
+        MASKED,
     params:
-        species="your_species"
-    threads: 4
+        species=config["repeatmasker_species"],
+        outdir=f"{R}/assembly/repeatmasker",
+    log:
+        f"{R}/logs/repeatmasker.log",
+    conda:
+        "envs/repeatmasker.yaml"
+    threads: config["threads"]["repeatmasker"]
     shell:
-        "RepeatMasker -species {params.species} -pa {threads} {input}"
+        """
+        mkdir -p {params.outdir}
+        RepeatMasker -species {params.species} -pa {threads} -dir {params.outdir} {input} > {log} 2>&1
+        # RepeatMasker writes <name>.masked only when it finds repeats
+        masked={params.outdir}/$(basename {input}).masked
+        if [ -s "$masked" ]; then cp "$masked" {output}; else cp {input} {output}; fi
+        """
 
-# Rule to index the de novo assembly with BWA
+
 rule bwa_index:
     input:
-        fasta="masked/de_novo_assambly_sample_masked.fna"
+        MASKED,
     output:
-        index_done="bwa_index.done"
+        multiext(MASKED, ".amb", ".ann", ".bwt", ".pac", ".sa"),
     log:
-        "bwa_index.log"
+        f"{R}/logs/bwa_index.log",
+    conda:
+        "envs/mapping.yaml"
     shell:
-        "bwa index {input} 2>&1 > {log} && touch {output.index_done}"
+        "bwa index {input} > {log} 2>&1"
 
-# Rule to map the samples against the de novo assembly using BWA
+
+rule faidx:
+    input:
+        MASKED,
+    output:
+        MASKED + ".fai",
+    conda:
+        "envs/variants.yaml"
+    shell:
+        "samtools faidx {input}"
+
+
+# ---------------------------------------------------------------- mapping
 rule bwa_mapping:
     input:
-        index_done="bwa_index.done",
-        sample1="trimmed/{sample}_1_paired.fastq.gz",
-        sample2="trimmed/{sample}_2_paired.fastq.gz",
-        fasta="masked/de_novo_assambly_sample_masked.fna"
+        index=rules.bwa_index.output,
+        fasta=MASKED,
+        r1=rules.quality_trimming.output.paired1,
+        r2=rules.quality_trimming.output.paired2,
     output:
-        sam="mapped/{sample}_mapped.sam"
-    threads: 20
+        f"{R}/mapped/{{sample}}.bam",
+    log:
+        f"{R}/logs/bwa_mem/{{sample}}.log",
+    conda:
+        "envs/mapping.yaml"
+    threads: config["threads"]["mapping"]
     shell:
-        "bwa mem -t {threads} {input.fasta} {input.sample1} {input.sample2} > {output.sam}"
+        """
+        bwa mem -t {threads} -R '@RG\\tID:{wildcards.sample}\\tSM:{wildcards.sample}' \
+            {input.fasta} {input.r1} {input.r2} 2> {log} \
+            | samtools sort -@ {threads} -O bam -o {output} -
+        """
 
-# Rule to sort SAM files with Samtools
-rule samtools_sort:
-    input:
-        sam="mapped/{sample}_mapped.sam"
-    output:
-        bam="mapped/{sample}_mapped.bam"
-    threads: 20
-    shell:
-        "samtools sort -@ {threads} -O bam -o {output.bam} {input.sam}"
 
-# Rule to mark and remove duplicates using Picard
 rule mark_duplicates:
     input:
-        bam="mapped/{sample}_mapped.bam"
+        f"{R}/mapped/{{sample}}.bam",
     output:
-        bam="deduplicated/{sample}_no_duplicates.bam",
-        metrics="deduplicated/{sample}_marked_duplicates_metrics.txt"
+        bam=f"{R}/deduplicated/{{sample}}.bam",
+        metrics=f"{R}/deduplicated/{{sample}}_duplicates_metrics.txt",
+    log:
+        f"{R}/logs/picard/{{sample}}.log",
+    conda:
+        "envs/mapping.yaml"
     shell:
-        "java -jar picard.jar MarkDuplicates I={input.bam} O={output.bam} M={output.metrics} REMOVE_DUPLICATES=true"
+        "picard MarkDuplicates I={input} O={output.bam} M={output.metrics} REMOVE_DUPLICATES=true > {log} 2>&1"
 
-# Rule to calculate coverage using CoverM
+
+rule index_bam:
+    input:
+        f"{R}/deduplicated/{{sample}}.bam",
+    output:
+        f"{R}/deduplicated/{{sample}}.bam.bai",
+    conda:
+        "envs/mapping.yaml"
+    shell:
+        "samtools index {input}"
+
+
+# ---------------------------------------------------------------- features
 rule coverage_calculation:
     input:
-        bam="deduplicated/{sample}_no_duplicates.bam"
+        f"{R}/deduplicated/{{sample}}.bam",
     output:
-        coverage="coverage/{sample}_coverage.csv"
+        f"{R}/coverage/{{sample}}.tsv",
+    log:
+        f"{R}/logs/coverm/{{sample}}.log",
+    conda:
+        "envs/coverm.yaml"
     shell:
-        "coverm contig --methods tpm --bam-files {input.bam} -o {output.coverage}"
+        "coverm contig --methods tpm --bam-files {input} --output-file {output} > {log} 2>&1"
 
-# Rule for heterozygosity calculation using BCFtools and an in-house script
+
+rule variant_calling:
+    input:
+        fasta=MASKED,
+        fai=MASKED + ".fai",
+        bams=expand(f"{R}/deduplicated/{{sample}}.bam", sample=SAMPLES),
+        bais=expand(f"{R}/deduplicated/{{sample}}.bam.bai", sample=SAMPLES),
+    output:
+        variants=f"{R}/variants/variants.vcf.gz",
+        filtered=f"{R}/variants/filtered_variants.vcf.gz",
+        genotypes=f"{R}/variants/genotypes.tsv",
+    params:
+        min_qual=config["min_qual"],
+    log:
+        f"{R}/logs/bcftools.log",
+    conda:
+        "envs/variants.yaml"
+    shell:
+        """
+        (bcftools mpileup -Ou -f {input.fasta} {input.bams} \
+            | bcftools call -mv -Oz -o {output.variants}
+        bcftools filter -i 'QUAL >= {params.min_qual}' -Oz -o {output.filtered} {output.variants}
+        bcftools query -H -f '%CHROM\\t%POS[\\t%GT]\\n' {output.filtered} > {output.genotypes}) 2> {log}
+        """
+
+
 rule heterozygosity_calculation:
     input:
-        fasta="masked/de_novo_assambly_sample_masked.fna",
-        bams=expand("deduplicated/{sample}_no_duplicates.bam", sample=SAMPLES)
+        f"{R}/variants/genotypes.tsv",
     output:
-        variants="variants/variants.vcf",
-        filtered_variants="variants/filtered_variants.vcf",
-        genotypes="variants/genotypes.txt",
-        heterozygosity="heterozygosity.txt"
+        f"{R}/heterozygosity/heterozygosity.csv",
+    conda:
+        "envs/python.yaml"
     shell:
-        """
-        bcftools mpileup -Ou -f {input.fasta} {input.bams} | \
-        bcftools call -mv -Ov -o {output.variants}
-        bcftools filter -i 'QUAL >= 30' -Ov -o {output.filtered_variants} {output.variants}
-        bcftools query -f '%CHROM\\t%POS\\t[%GT\\t]\\n' {output.filtered_variants} > {output.genotypes}
-        python calculate_heterozygosity.py {output.genotypes} > {output.heterozygosity}
-        """
+        "python {SRC}/calculate_heterozygosity.py {input} -o {output}"
 
-# Rule for GC content calculation using an in-house Python script
-rule gc_content_calculation:
+
+rule gc_content_reads:
     input:
-        bam="deduplicated/{sample}_no_duplicates.bam",
-        bed="masked/de_novo_assambly_sample_masked.fna.bed"
+        bam=f"{R}/deduplicated/{{sample}}.bam",
+        bai=f"{R}/deduplicated/{{sample}}.bam.bai",
     output:
-        gc_content="gc_content/{sample}_gc_content.txt"
+        f"{R}/gc_content/{{sample}}.csv",
+    conda:
+        "envs/python.yaml"
     shell:
-        "python gc_content.py {input.bam} {input.bed} > {output.gc_content}"
+        "python {SRC}/gc_content.py reads {input.bam} -o {output}"
 
 
+rule gc_content_contigs:
+    input:
+        ASSEMBLY,
+    output:
+        f"{R}/gc_content/contigs.csv",
+    conda:
+        "envs/python.yaml"
+    shell:
+        "python {SRC}/gc_content.py contig {input} -o {output}"
+
+
+# ---------------------------------------------------------------- labels
+rule clean_classification:
+    input:
+        classification=config["classification"],
+        chrom_table=config["chrom_table"],
+    output:
+        csv=f"{R}/classification/clean_classified.csv",
+        plot=f"{R}/classification/classification_plot.pdf",
+    params:
+        species=config["reference_species"],
+    conda:
+        "envs/r.yaml"
+    shell:
+        "Rscript {SRC}/clean_classification.R {params.species} {input.classification} "
+        "{input.chrom_table} {output.csv} {output.plot}"
+
+
+# ---------------------------------------------------------------- dataset + models
+rule data_preprocessing:
+    input:
+        samples=config["samples"],
+        classification=f"{R}/classification/clean_classified.csv",
+        coverage=expand(f"{R}/coverage/{{sample}}.tsv", sample=SAMPLES),
+        heterozygosity=f"{R}/heterozygosity/heterozygosity.csv",
+        gc_reads=expand(f"{R}/gc_content/{{sample}}.csv", sample=SAMPLES),
+        gc_contig=f"{R}/gc_content/contigs.csv",
+    output:
+        features=f"{R}/dataset/features.csv",
+    params:
+        system=config["system"],
+        outdir=f"{R}/dataset",
+    conda:
+        "envs/python.yaml"
+    shell:
+        """
+        python {SRC}/data_preprocessing.py --samples {input.samples} \
+            --classification {input.classification} --coverage {input.coverage} \
+            --heterozygosity {input.heterozygosity} --gc-reads {input.gc_reads} \
+            --gc-contig {input.gc_contig} --system {params.system} --outdir {params.outdir}
+        """
+
+
+rule graphs:
+    input:
+        f"{R}/dataset/features.csv",
+    output:
+        f"{R}/plots/scatter_plot_coverage.pdf",
+        f"{R}/plots/scatter_plot_heterozygosity.pdf",
+        f"{R}/plots/scatter_plot_GC.pdf",
+        f"{R}/plots/class_count.pdf",
+    params:
+        outdir=f"{R}/plots",
+    conda:
+        "envs/python.yaml"
+    shell:
+        "python {SRC}/graphs.py {input} --outdir {params.outdir}"
+
+
+rule machine_learning:
+    input:
+        f"{R}/dataset/features.csv",
+    output:
+        metrics=f"{R}/ml/model_metrics.csv",
+        roc=f"{R}/ml/roc_comparison.pdf",
+    params:
+        outdir=f"{R}/ml",
+    conda:
+        "envs/python.yaml"
+    threads: config["threads"]["mapping"]
+    shell:
+        "python {SRC}/machine_learning_approach.py {input} --outdir {params.outdir} --n-jobs {threads}"
