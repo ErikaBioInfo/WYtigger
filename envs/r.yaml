@@ -1,0 +1,6 @@
+channels: [conda-forge]
+dependencies:
+  - r-base
+  - r-dplyr
+  - r-readr
+  - r-ggplot2

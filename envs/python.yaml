@@ -1,0 +1,11 @@
+channels: [conda-forge, bioconda]
+dependencies:
+  - python=3.11
+  - pandas
+  - numpy
+  - scipy
+  - pysam
+  - scikit-learn
+  - imbalanced-learn
+  - matplotlib
+  - seaborn

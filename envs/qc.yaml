@@ -1,0 +1,4 @@
+channels: [conda-forge, bioconda]
+dependencies:
+  - fastqc=0.12.1
+  - trimmomatic=0.39

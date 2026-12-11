@@ -1,2 +1,36 @@
-input_folder: "/path/to/your/input_folder"
-output_dir: "data/wz"
+# WYtigger configuration
+# Copy this file (e.g. config_wz.yaml) and run: snakemake --configfile config_wz.yaml ...
+
+# Sample sheet (TSV): sample, sex (F/M), r1, r2
+samples: "samples.tsv"
+
+# De novo assembly whose contigs will be classified
+assembly: "/path/to/de_novo_assembly.fna"
+
+# Sex chromosome system: "XY" (e.g. human) or "ZW" (e.g. chicken)
+system: "XY"
+
+# Contig-to-chromosome assignment against the reference genome (MUMmer output,
+# whitespace separated: chromosome, contig, start, end) and the reference's
+# chromosome name table. See src/clean_classification.R for the expected formats.
+classification: "/path/to/resum_classification.csv"
+chrom_table: "/path/to/names_hg38.txt"      # human: names_hg38.txt | chicken: sequence_report.tsv
+reference_species: "human"                  # "human" or "gallus" (selects the chrom_table format)
+
+# RepeatMasker species name (e.g. "human", "chicken")
+repeatmasker_species: "human"
+
+# Trimmomatic adapter file. With the bioconda package it is usually
+# $CONDA_PREFIX/share/trimmomatic/adapters/TruSeq3-PE.fa
+adapters: "TruSeq3-PE.fa"
+
+# Minimum variant QUAL kept for heterozygosity
+min_qual: 30
+
+# Where all outputs are written
+results_dir: "results"
+
+threads:
+  trimming: 10
+  repeatmasker: 4
+  mapping: 20

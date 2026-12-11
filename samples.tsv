@@ -1,0 +1,7 @@
+sample	sex	r1	r2
+SRR11567976	M	/path/to/reads/SRR11567976_1.fastq.gz	/path/to/reads/SRR11567976_2.fastq.gz
+SRR13996603	M	/path/to/reads/SRR13996603_1.fastq.gz	/path/to/reads/SRR13996603_2.fastq.gz
+SRR8893602	M	/path/to/reads/SRR8893602_1.fastq.gz	/path/to/reads/SRR8893602_2.fastq.gz
+SRR19888834	F	/path/to/reads/SRR19888834_1.fastq.gz	/path/to/reads/SRR19888834_2.fastq.gz
+SRR19888872	F	/path/to/reads/SRR19888872_1.fastq.gz	/path/to/reads/SRR19888872_2.fastq.gz
+SRR19888877	F	/path/to/reads/SRR19888877_1.fastq.gz	/path/to/reads/SRR19888877_2.fastq.gz
