@@ -1,6 +1,11 @@
 # WYtigger
 Identifying autosomal and sex-linked contigs using a machine learning-based classifier
 
+> **Note:** this repository accompanies a master's thesis. The code was revised after the
+> thesis was presented: heterozygosity, the female − male differences and the model training
+> procedure changed, so the current version is not expected to reproduce the thesis figures
+> exactly. The original code is available under the tag `thesis-version`.
+
 ## Repository structure
 
 ```
