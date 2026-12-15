@@ -6,6 +6,12 @@ Identifying autosomal and sex-linked contigs using a machine learning-based clas
 > procedure changed, so the current version is not expected to reproduce the thesis figures
 > exactly. The original code is available under the tag `thesis-version`.
 
+![Female / male coverage ratio per contig in chicken](docs/coverage_ratio_chicken.png)
+
+*Coverage ratio between 3 female and 3 male chickens (ZW system) for 1,442 contigs. Females
+carry one Z and one W, males two Z: W contigs have higher coverage in females and Z contigs
+tend to have lower coverage. TPM is normalized by the autosomal median of each sample.*
+
 ## Repository structure
 
 ```
@@ -21,6 +27,7 @@ src/
   data_preprocessing.py         # merge features, female - male differences, class labels
   graphs.py                     # per-chromosome plots of the features
   machine_learning_approach.py  # model tuning and evaluation
+  coverage_ratio_figure.py      # female / male coverage ratio figure (standalone)
 ```
 
 ## Usage
