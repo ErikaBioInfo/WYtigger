@@ -1,5 +1,6 @@
 channels: [conda-forge, bioconda]
 dependencies:
   - bwa=0.7.17
-  - samtools>=1.7
+  - samtools=1.7
   - picard=2.18.0
+  - openjdk=8      # picard 2.18 targets Java 8

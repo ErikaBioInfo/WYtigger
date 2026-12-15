@@ -1,0 +1,10 @@
+# Launcher environment: only what is needed to run the pipeline.
+# Every rule installs its own tools from envs/*.yaml with --use-conda.
+#   conda env create -f environment.yaml
+#   conda activate wytigger
+#   snakemake --use-conda --cores 20
+name: wytigger
+channels: [conda-forge, bioconda]
+dependencies:
+  - python=3.11
+  - snakemake>=8

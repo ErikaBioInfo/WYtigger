@@ -7,6 +7,7 @@ Identifying autosomal and sex-linked contigs using a machine learning-based clas
 Snakefile                 # full pipeline: reads -> features -> dataset -> models
 config.yaml               # paths and parameters (edit or copy per dataset)
 samples.tsv               # sample sheet: sample, sex (F/M), r1, r2
+environment.yaml          # launcher conda environment (Snakemake)
 envs/                     # conda environments used by each rule
 src/
   calculate_heterozygosity.py   # observed heterozygosity per contig and sample
@@ -19,7 +20,13 @@ src/
 
 ## Usage
 
-1. Install [Snakemake](https://snakemake.readthedocs.io) and conda/mamba.
+1. Create and activate the launcher environment (Snakemake only; each rule installs its
+   own tools from `envs/` the first time it runs with `--use-conda`):
+
+   ```bash
+   conda env create -f environment.yaml
+   conda activate wytigger
+   ```
 2. Edit `config.yaml` (assembly, `system: XY|ZW`, classification files, RepeatMasker
    species, adapters) and `samples.tsv` (one row per sample with its sex and FASTQ files).
    The contig-to-chromosome assignment (`classification`) is the MUMmer output of the
